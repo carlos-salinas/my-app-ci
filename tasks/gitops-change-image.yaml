@@ -1,0 +1,46 @@
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: gitops-change-image
+  annotations:
+    tekton.dev/displayName: GitOps Change Image
+spec:
+  description: >-
+    Updates the container image reference in a Kubernetes deployment manifest
+    within a cloned GitOps repository.
+  params:
+    - name: image
+      type: string
+      description: Full image reference (tag or digest)
+    - name: deployment-file
+      type: string
+      description: Path to the deployment manifest relative to the workspace root
+      default: bgd/base/deploy.yaml
+  workspaces:
+    - name: source
+  steps:
+    - name: update-image
+      image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+      workingDir: $(workspaces.source.path)
+      script: |
+        #!/usr/bin/env bash
+        set -eu
+
+        deploy="$(params.deployment-file)"
+        image="$(params.image)"
+
+        if [ ! -f "${deploy}" ]; then
+          echo "Deployment file not found: ${deploy}"
+          exit 1
+        fi
+
+        echo "Setting image to: ${image}"
+
+        # Match both "image:" and "- image:" container lines (Deployment list syntax)
+        sed -i \
+          -e "s|^\([[:space:]]*- \)image:.*|\1image: ${image}|" \
+          -e "s|^\([[:space:]]*\)image:.*|\1image: ${image}|" \
+          "${deploy}"
+
+        echo "Updated ${deploy}:"
+        grep 'image:' "${deploy}"

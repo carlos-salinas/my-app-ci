@@ -1,0 +1,178 @@
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: build-and-gitops
+  annotations:
+    tekton.dev/displayName: Build my-app and update GitOps
+spec:
+  description: >-
+    Clones the application source from GitHub, builds and pushes a container
+    image, then updates the deployment manifest in the GitOps repository so
+    OpenShift GitOps (Argo CD) can reconcile the cluster.
+  params:
+    - name: app-repo-url
+      type: string
+      description: Git URL for the application source repository
+      default: https://github.com/carlos-salinas/my-app
+    - name: app-repo-revision
+      type: string
+      description: Git revision for the application source repository
+      default: master
+    - name: gitops-repo-url
+      type: string
+      description: Git URL for the GitOps configuration repository
+      default: https://github.com/carlos-salinas/my-app-gitops
+    - name: gitops-repo-revision
+      type: string
+      description: Git revision for the GitOps repository
+      default: main
+    - name: image
+      type: string
+      description: Container image repository without tag (e.g. quay.io/carlos-salinas/my-app)
+    - name: tls-verify
+      type: string
+      description: Verify TLS when pushing to the container registry
+      default: "true"
+    - name: dockerfile
+      type: string
+      description: Path to the Dockerfile relative to the repository root
+      default: Dockerfile
+    - name: deployment-file
+      type: string
+      description: Deployment manifest path within the GitOps repository
+      default: bgd/base/deploy.yaml
+    - name: git-commit-message
+      type: string
+      description: Commit message for the GitOps repository update
+      default: "[CI] Update my-app image"
+  workspaces:
+    - name: shared-workspace
+      description: Shared workspace for source clone, image build, and GitOps updates
+    - name: git-credentials
+      description: Git credentials for cloning and pushing repositories
+      optional: true
+    - name: docker-credentials
+      description: Registry credentials for pushing the built image
+      optional: true
+  tasks:
+    - name: fetch-app-repository
+      taskRef:
+        resolver: cluster
+        params:
+          - name: kind
+            value: task
+          - name: name
+            value: git-clone
+          - name: namespace
+            value: openshift-pipelines
+      params:
+        - name: URL
+          value: $(params.app-repo-url)
+        - name: REVISION
+          value: $(params.app-repo-revision)
+        - name: DELETE_EXISTING
+          value: "true"
+      workspaces:
+        - name: output
+          workspace: shared-workspace
+
+    - name: build-image
+      runAfter:
+        - fetch-app-repository
+      taskRef:
+        resolver: cluster
+        params:
+          - name: kind
+            value: task
+          - name: name
+            value: buildah
+          - name: namespace
+            value: openshift-pipelines
+      params:
+        - name: IMAGE
+          value: $(params.image):$(tasks.fetch-app-repository.results.COMMIT)
+        - name: DOCKERFILE
+          value: $(params.dockerfile)
+        - name: CONTEXT
+          value: .
+        - name: TLS_VERIFY
+          value: $(params.tls-verify)
+      workspaces:
+        - name: source
+          workspace: shared-workspace
+        - name: dockerconfig
+          workspace: docker-credentials
+
+    - name: fetch-gitops-repository
+      runAfter:
+        - build-image
+      taskRef:
+        resolver: cluster
+        params:
+          - name: kind
+            value: task
+          - name: name
+            value: git-clone
+          - name: namespace
+            value: openshift-pipelines
+      params:
+        - name: URL
+          value: $(params.gitops-repo-url)
+        - name: REVISION
+          value: $(params.gitops-repo-revision)
+        - name: DELETE_EXISTING
+          value: "true"
+      workspaces:
+        - name: output
+          workspace: shared-workspace
+
+    - name: update-gitops-manifest
+      runAfter:
+        - fetch-gitops-repository
+      taskRef:
+        name: gitops-change-image
+      params:
+        - name: image
+          value: $(tasks.build-image.results.IMAGE_URL)@$(tasks.build-image.results.IMAGE_DIGEST)
+        - name: deployment-file
+          value: $(params.deployment-file)
+      workspaces:
+        - name: source
+          workspace: shared-workspace
+
+    - name: push-gitops
+      runAfter:
+        - update-gitops-manifest
+      taskRef:
+        resolver: cluster
+        params:
+          - name: kind
+            value: task
+          - name: name
+            value: git-cli
+          - name: namespace
+            value: openshift-pipelines
+      params:
+        - name: DELETE_EXISTING
+          value: "false"
+        - name: GIT_USER_NAME
+          value: OpenShift Pipeline
+        - name: GIT_USER_EMAIL
+          value: tekton@example.com
+        - name: GIT_SCRIPT
+          value: |
+            git config --global --add safe.directory "$(pwd)"
+            # git-clone leaves a detached HEAD; create the target branch from current tree
+            git checkout -B $(params.gitops-repo-revision)
+            git add .
+            if git diff --cached --quiet; then
+              echo "No GitOps changes to commit"
+              exit 0
+            fi
+            git commit -m "$(params.git-commit-message)"
+            git push origin $(params.gitops-repo-revision)
+      workspaces:
+        - name: source
+          workspace: shared-workspace
+        - name: basic-auth
+          workspace: git-credentials
